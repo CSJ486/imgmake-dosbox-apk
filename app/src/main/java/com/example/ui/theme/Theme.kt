@@ -19,10 +19,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.core.view.WindowCompat
 
 private const val SAN_FRANCISCO_ASSET_FOLDER = "fonts"
-private const val SAN_FRANCISCO_ASSET_FILE = "SanFranciscoDisplay-Regular.ttf"
+private const val SAN_FRANCISCO_ASSET_FILE = "SFPRODISPLAYBOLD.TTF"
 
 /**
- * Loads SanFranciscoDisplay-Regular.ttf from app/src/main/assets/fonts/ if present,
+ * Loads SFPRODISPLAYBOLD.TTF from app/src/main/assets/fonts/ if present,
  * falling back cleanly to FontFamily.SansSerif until the user adds the .ttf file.
  */
 fun resolveAppFontFamily(context: Context): FontFamily {
