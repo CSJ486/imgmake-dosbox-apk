@@ -1,36 +1,151 @@
-name: Build APK
+name: Build Release APK
 
 on:
   push:
     branches:
       - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
+    name: Build and Release apk-release.apk
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Verify Java environment
+        run: |
+          java -version
+          echo "JAVA_HOME=${JAVA_HOME:-}"
+          JAVA_VER_LINE=$(java -version 2>&1 | head -n 1)
+          JAVA_MAJOR=$(echo "$JAVA_VER_LINE" | sed -E 's/.*version "([0-9]+).*/\1/')
+          if ! [[ "$JAVA_MAJOR" =~ ^[0-9]+$ ]]; then
+            echo "Error: Could not detect Java major version from: $JAVA_VER_LINE"
+            exit 1
+          fi
+          if [ "$JAVA_MAJOR" -lt 17 ]; then
+            echo "Error: Java 17 or newer is required, found Java $JAVA_MAJOR"
+            exit 1
+          fi
+          echo "Verified Java major version: $JAVA_MAJOR"
 
-      - name: Setup Gradle
+      - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
-
-      - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-
         with:
-          name: app-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          gradle-version: "9.3.1"
+
+      - name: Prepare release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="${RUNNER_TEMP}/my-upload-key.jks"
+          rm -f "$KEYSTORE_FILE"
+
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$SECRET_STORE_PASSWORD" ] && [ -n "$SECRET_KEY_PASSWORD" ]; then
+            echo "Using repository release signing keystore from GitHub Secrets."
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "No release keystore secrets configured; generating temporary runner keystore."
+            TEMP_PASS=$(openssl rand -hex 16)
+            echo "::add-mask::$TEMP_PASS"
+            "${JAVA_HOME}/bin/keytool" -genkeypair \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype JKS \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -alias upload \
+              -storepass "$TEMP_PASS" \
+              -keypass "$TEMP_PASS" \
+              -dname "CN=Android Release,O=Android,C=US"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
+          fi
+
+          if [ ! -f "$KEYSTORE_FILE" ] || [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "Error: Release keystore could not be created at $KEYSTORE_FILE"
+            exit 1
+          fi
+
+      - name: Build release APK
+        run: gradle :app:assembleRelease --stacktrace --no-daemon
+
+      - name: Verify release APK
+        run: |
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -e "$APK_PATH" ]; then
+            echo "Error: Expected release APK not found at $APK_PATH"
+            if [ -d "app/build/outputs/apk" ]; then
+              echo "Discovered files under app/build/outputs/apk:"
+              find app/build/outputs/apk -type f -name "*.apk"
+            fi
+            exit 1
+          fi
+          if [ ! -f "$APK_PATH" ] || [ ! -s "$APK_PATH" ]; then
+            echo "Error: $APK_PATH is not a non-empty regular file"
+            exit 1
+          fi
+          echo "Verified release APK: $APK_PATH ($(stat -c%s "$APK_PATH") bytes)"
+
+      - name: Prepare apk-release.apk
+        id: prepare_apk
+        run: |
+          RELEASE_DIR="${RUNNER_TEMP}/release-assets"
+          mkdir -p "$RELEASE_DIR"
+          TARGET_APK="${RELEASE_DIR}/apk-release.apk"
+          cp "app/build/outputs/apk/release/app-release.apk" "$TARGET_APK"
+          if [ ! -f "$TARGET_APK" ] || [ ! -s "$TARGET_APK" ]; then
+            echo "Error: Failed to prepare $TARGET_APK"
+            exit 1
+          fi
+          echo "asset_path=$TARGET_APK" >> "$GITHUB_OUTPUT"
+          echo "Prepared release asset: $TARGET_APK"
+
+      - name: Upload apk-release.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-release
+          path: ${{ steps.prepare_apk.outputs.asset_path }}
+          if-no-files-found: error
+
+      - name: Publish apk-release.apk to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh --version
+          ASSET_PATH="${{ steps.prepare_apk.outputs.asset_path }}"
+          if [ ! -f "$ASSET_PATH" ] || [ ! -s "$ASSET_PATH" ] || [[ "$ASSET_PATH" != *.apk ]]; then
+            echo "Error: Prepared release asset is invalid: $ASSET_PATH"
+            exit 1
+          fi
+
+          TAG_NAME="release-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          RELEASE_TITLE="Release APK Build #${GITHUB_RUN_NUMBER}"
+
+          gh release create "$TAG_NAME" "$ASSET_PATH" \
+            --title "$RELEASE_TITLE" \
+            --target "${GITHUB_SHA}" \
+            --latest \
+            --notes "Automatically generated release APK (\`apk-release.apk\`) built by GitHub Actions from commit \`${GITHUB_SHA}\`."
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/my-upload-key.jks"

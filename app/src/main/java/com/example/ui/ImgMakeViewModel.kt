@@ -6,9 +6,12 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AppDatabase
 import com.example.data.ProfileEntity
 import com.example.engine.DiskImageBuilder
+import com.example.engine.DiskTemplates
+import com.example.engine.DiskValidator
 import com.example.engine.DosBoxBatGenerator
 import com.example.engine.FsSpec
 import com.example.engine.ImgSpec
+import com.example.engine.ValidationResult
 import com.example.engine.ZipExportManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -16,7 +19,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
-import java.io.FileOutputStream
 import java.io.OutputStream
 
 data class ImgMakeState(
@@ -25,6 +27,7 @@ data class ImgMakeState(
     val zipFilename: String = "IMGMAKE.ZIP",
     
     val selectedTemplate: String = "MS-DOS 3.x",
+    val selectedQuickPreset: String = "",
     val diskType: String = "fd_720",
     
     val customSizeMiB: String = "",
@@ -32,15 +35,15 @@ data class ImgMakeState(
     val customChsH: String = "",
     val customChsS: String = "",
     
-    val volumeLabel: String = "NO NAME",
-    val filesystem: String = "Auto", // Auto, FAT12, FAT16
-    val spc: String = "Auto", // Auto, 1, 2, 4, 8, 16, 32, 64, 128
+    val volumeLabel: String = "MSDOS3",
+    val filesystem: String = "FAT12", // Auto, FAT12, FAT16
+    val spc: String = "2", // Auto, 1, 2, 4, 8, 16, 32, 64, 128
     val fatCopies: String = "2",
-    val rootDirEntries: String = "Auto", // Auto, custom
-    val customRootDir: String = "",
+    val rootDirEntries: String = "112", // Auto, 56, 112, 224, 512, 1024, Custom
+    val customRootDir: String = "112",
     
     val noFs: Boolean = false,
-    val dosBoxDevice: String = "2", // A, B, C, etc or 2, 3
+    val dosBoxDevice: String = "A", // A, B, C, etc or 2, 3
     
     // BAT Editor
     val batDiskFilename: String = "DISK.IMG",
@@ -60,41 +63,103 @@ data class ImgMakeState(
     val isProcessing: Boolean = false,
     val progressMessage: String = "",
     val progressPercent: Int = 0,
-    val error: String? = null
+    val error: String? = null,
+
+    // Real-time Validation Result
+    val validation: ValidationResult = ValidationResult(isValid = true)
 )
 
 class ImgMakeViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val _state = MutableStateFlow(ImgMakeState())
+    private val _state = MutableStateFlow(
+        run {
+            val initial = ImgMakeState()
+            val vResult = runValidation(initial)
+            initial.copy(validation = vResult)
+        }
+    )
     val state: StateFlow<ImgMakeState> = _state.asStateFlow()
 
     private val profileDao = AppDatabase.getDatabase(application).profileDao()
     val profiles = profileDao.getAllProfiles()
 
-    fun updateState(update: (ImgMakeState) -> ImgMakeState) {
-        _state.update(update)
-    }
-
-    fun applyTemplate(templateName: String) {
-        when (templateName) {
-            "MS-DOS 3.x" -> updateState { it.copy(diskType = "fd_720", volumeLabel = "MSDOS3") }
-            "MS-DOS 5/6" -> updateState { it.copy(diskType = "fd_1440", volumeLabel = "MSDOS6") }
-            "MS-DOS 20 MB HDD" -> updateState { it.copy(diskType = "hd_st225", volumeLabel = "MSDOS") }
-            "MS-DOS 250 MB HDD" -> updateState { it.copy(diskType = "hd_250", volumeLabel = "MSDOS") }
-            "Windows 3.1" -> updateState { it.copy(diskType = "hd_250", volumeLabel = "WIN31") }
-            "Windows 95" -> updateState { it.copy(diskType = "hd_520", volumeLabel = "WIN95") }
-            "Windows 98" -> updateState { it.copy(diskType = "hd_1gig", volumeLabel = "WIN98") }
+    companion object {
+        fun runValidation(s: ImgMakeState): ValidationResult {
+            return DiskValidator.validate(
+                diskType = s.diskType,
+                customSizeMiB = s.customSizeMiB,
+                customChsC = s.customChsC,
+                customChsH = s.customChsH,
+                customChsS = s.customChsS,
+                noFs = s.noFs,
+                filesystem = s.filesystem,
+                spc = s.spc,
+                fatCopies = s.fatCopies,
+                rootDirEntries = s.rootDirEntries,
+                customRootDir = s.customRootDir,
+                dosBoxDevice = s.dosBoxDevice,
+                volumeLabel = s.volumeLabel,
+                imgFilename = s.imgFilename,
+                batFilename = s.batFilename,
+                zipFilename = s.zipFilename
+            )
         }
     }
 
-    fun applyQuickPreset(preset: String) {
-        when (preset) {
-            "720 KB DOS floppy" -> updateState { it.copy(diskType = "fd_720") }
-            "1.44 MB DOS floppy" -> updateState { it.copy(diskType = "fd_1440") }
-            "2.88 MB DOS floppy" -> updateState { it.copy(diskType = "fd_2880") }
-            "20 MB HDD" -> updateState { it.copy(diskType = "hd_st225") }
-            "250 MB HDD" -> updateState { it.copy(diskType = "hd_250") }
-            "520 MB HDD" -> updateState { it.copy(diskType = "hd_520") }
+    fun updateState(update: (ImgMakeState) -> ImgMakeState) {
+        _state.update { current ->
+            val updated = update(current)
+            val vResult = runValidation(updated)
+            updated.copy(validation = vResult)
+        }
+    }
+
+    fun applyTemplate(templateName: String) {
+        val template = DiskTemplates.getTemplateByName(templateName)
+        if (template != null) {
+            updateState {
+                it.copy(
+                    selectedTemplate = template.name,
+                    selectedQuickPreset = "",
+                    diskType = template.diskType,
+                    filesystem = template.filesystem,
+                    volumeLabel = template.volumeLabel,
+                    spc = template.spc,
+                    fatCopies = template.fatCopies,
+                    rootDirEntries = template.rootDirEntries,
+                    customRootDir = template.rootDirEntries,
+                    noFs = template.noFs,
+                    dosBoxDevice = template.dosBoxDevice,
+                    customSizeMiB = "",
+                    customChsC = "",
+                    customChsH = "",
+                    customChsS = ""
+                )
+            }
+        }
+    }
+
+    fun applyQuickPreset(presetName: String) {
+        val qp = DiskTemplates.getQuickPresetByName(presetName)
+        if (qp != null) {
+            updateState {
+                it.copy(
+                    selectedQuickPreset = qp.name,
+                    diskType = qp.diskType,
+                    filesystem = qp.filesystem,
+                    volumeLabel = qp.volumeLabel,
+                    spc = qp.spc,
+                    fatCopies = qp.fatCopies,
+                    rootDirEntries = qp.rootDirEntries,
+                    customRootDir = qp.rootDirEntries,
+                    noFs = qp.noFs,
+                    dosBoxDevice = qp.dosBoxDevice,
+                    customSizeMiB = "",
+                    customChsC = "",
+                    customChsH = "",
+                    customChsS = ""
+                )
+            }
         }
     }
 
@@ -113,10 +178,10 @@ class ImgMakeViewModel(application: Application) : AndroidViewModel(application)
                 customHeads = s.customChsH.toIntOrNull() ?: -1,
                 customSectors = s.customChsS.toIntOrNull() ?: -1,
                 volumeLabel = s.volumeLabel,
-                filesystem = when(s.filesystem) { "FAT12" -> 12; "FAT16" -> 16; else -> 0 },
+                filesystem = when (s.filesystem) { "FAT12" -> 12; "FAT16" -> 16; else -> 0 },
                 spc = s.spc.toIntOrNull() ?: 0,
                 fatCopies = s.fatCopies.toIntOrNull() ?: 2,
-                rootDirEntries = s.customRootDir.toIntOrNull() ?: 0,
+                rootDirEntries = if (s.rootDirEntries == "Custom") s.customRootDir.toIntOrNull() ?: 0 else s.rootDirEntries.toIntOrNull() ?: 0,
                 noFs = s.noFs,
                 dosBoxDevice = s.dosBoxDevice,
                 exportImg = s.exportImg,
@@ -130,6 +195,7 @@ class ImgMakeViewModel(application: Application) : AndroidViewModel(application)
 
     fun loadProfile(profile: ProfileEntity) {
         updateState {
+            val rootEntriesStr = if (profile.rootDirEntries > 0) profile.rootDirEntries.toString() else "Auto"
             it.copy(
                 imgFilename = profile.imgFilename,
                 batFilename = profile.batFilename,
@@ -141,11 +207,11 @@ class ImgMakeViewModel(application: Application) : AndroidViewModel(application)
                 customChsH = if (profile.customHeads > 0) profile.customHeads.toString() else "",
                 customChsS = if (profile.customSectors > 0) profile.customSectors.toString() else "",
                 volumeLabel = profile.volumeLabel,
-                filesystem = when(profile.filesystem) { 12 -> "FAT12"; 16 -> "FAT16"; else -> "Auto" },
+                filesystem = when (profile.filesystem) { 12 -> "FAT12"; 16 -> "FAT16"; else -> "Auto" },
                 spc = if (profile.spc > 0) profile.spc.toString() else "Auto",
                 fatCopies = profile.fatCopies.toString(),
-                customRootDir = if (profile.rootDirEntries > 0) profile.rootDirEntries.toString() else "",
-                rootDirEntries = if (profile.rootDirEntries > 0) "Custom" else "Auto",
+                customRootDir = if (profile.rootDirEntries > 0) profile.rootDirEntries.toString() else "512",
+                rootDirEntries = rootEntriesStr,
                 noFs = profile.noFs,
                 dosBoxDevice = profile.dosBoxDevice,
                 exportImg = profile.exportImg,
@@ -158,6 +224,11 @@ class ImgMakeViewModel(application: Application) : AndroidViewModel(application)
 
     fun buildImgSpec(): ImgSpec {
         val s = state.value
+        val validation = s.validation
+        if (!validation.isValid) {
+            throw IllegalArgumentException("Invalid configuration: " + validation.errors.first().message)
+        }
+
         var c = 0; var h = 0; var sct = 0; var mdesc = 0xF8; var rtent = 512
         when (s.diskType) {
             "fd_160" -> { mdesc = 0xFE; rtent = 56; c = 40; h = 1; sct = 8 }
@@ -200,16 +271,21 @@ class ImgMakeViewModel(application: Application) : AndroidViewModel(application)
             return ImgSpec(cylinders = c, heads = h, sectors = sct, fs = null, noFs = true)
         }
 
-        if (s.rootDirEntries == "Custom") {
-            rtent = s.customRootDir.toIntOrNull() ?: rtent
+        if (s.rootDirEntries != "Auto") {
+            val custom = if (s.rootDirEntries == "Custom") s.customRootDir.toIntOrNull() else s.rootDirEntries.toIntOrNull()
+            if (custom != null && custom > 0) {
+                rtent = custom
+            }
         }
 
         val chs = c.toLong() * h * sct
         val voff = if (mdesc == 0xF8) sct.toLong() else 0L
         val vsize = chs - voff
         
-        var type = if (s.filesystem == "FAT12") 12 else if (s.filesystem == "FAT16") 16 else {
-            if (vsize >= 24576L) 16 else 12
+        var type = when (s.filesystem) {
+            "FAT12" -> 12
+            "FAT16" -> 16
+            else -> if (vsize >= 24576L) 16 else 12
         }
         
         var spc = s.spc.toIntOrNull() ?: -1
@@ -217,11 +293,11 @@ class ImgMakeViewModel(application: Application) : AndroidViewModel(application)
             if (chs >= 1048576L) spc = 4
             else if (chs >= 131072L) spc = 2
             else spc = 1
-        }
-        
-        val maxClusters = if (type == 12) 0x0FF6L else 0xFFF6L
-        while (vsize >= spc * (maxClusters - 2L) && spc < 128) {
-            spc = spc shl 1
+
+            val maxClusters = if (type == 12) 0x0FF6L else 0xFFF6L
+            while (vsize >= spc * (maxClusters - 2L) && spc < 128) {
+                spc = spc shl 1
+            }
         }
         
         val fatsize = if (type == 12) {
@@ -248,14 +324,21 @@ class ImgMakeViewModel(application: Application) : AndroidViewModel(application)
 
     fun exportToZip(outputStream: OutputStream, cacheDir: File) {
         val s = state.value
+        val validation = s.validation
+        if (!validation.isValid) {
+            val errorSummary = "Validation Error:\n" + validation.errors.joinToString("\n") { "• " + it.message }
+            updateState { it.copy(error = errorSummary) }
+            return
+        }
+
         updateState { it.copy(isProcessing = true, progressMessage = "Initializing...", progressPercent = 0, error = null) }
         
         viewModelScope.launch {
             try {
                 val spec = buildImgSpec()
                 
-                val imgFile = File(cacheDir, s.imgFilename.ifEmpty { "IMGMAKE.IMG" }.let { if(it.endsWith(".IMG", true)) it else "$it.IMG" })
-                val batFile = File(cacheDir, s.batFilename.ifEmpty { "IMGMAKE.BAT" }.let { if(it.endsWith(".BAT", true)) it else "$it.BAT" })
+                val imgFile = File(cacheDir, s.imgFilename.ifEmpty { "IMGMAKE.IMG" }.let { if (it.endsWith(".IMG", true)) it else "$it.IMG" })
+                val batFile = File(cacheDir, s.batFilename.ifEmpty { "IMGMAKE.BAT" }.let { if (it.endsWith(".BAT", true)) it else "$it.BAT" })
                 val txtFile = File(cacheDir, "IMGMAKE_INFO.TXT")
                 
                 val filesToZip = mutableListOf<Pair<String, File>>()
@@ -324,14 +407,19 @@ class ImgMakeViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun copyCurrentSettingsToBatEditor() {
-        val spec = buildImgSpec()
-        val defaultDevice = if (state.value.noFs) state.value.dosBoxDevice else if (spec.fs?.mdesc == 0xF8) "C" else "A"
+        val spec = try {
+            buildImgSpec()
+        } catch (e: Exception) {
+            null
+        }
+        val s = state.value
+        val defaultDevice = if (s.noFs) s.dosBoxDevice else if (spec?.fs?.mdesc == 0xF8) "C" else "A"
         updateState { 
             it.copy(
-                batDiskFilename = it.imgFilename.ifEmpty { "IMGMAKE.IMG" }.replace(".IMG", ".IMG", ignoreCase = true),
-                batChsC = spec.cylinders.toString(),
-                batChsH = spec.heads.toString(),
-                batChsS = spec.sectors.toString(),
+                batDiskFilename = it.imgFilename.ifEmpty { "IMGMAKE.IMG" },
+                batChsC = spec?.cylinders?.toString() ?: (if (s.diskType == "hd") s.customChsC else "80"),
+                batChsH = spec?.heads?.toString() ?: (if (s.diskType == "hd") s.customChsH else "2"),
+                batChsS = spec?.sectors?.toString() ?: (if (s.diskType == "hd") s.customChsS else "18"),
                 batDevice = defaultDevice
             )
         }
